@@ -448,6 +448,7 @@ function viewEditor() {
           <button class="btn primary" id="btnMail" type="button">${ICON.mail}<span>Envoyer par mail</span></button>
           <button class="btn" id="btnPreview" type="button">${ICON.eye}<span>Aperçu PDF</span></button>
           <button class="btn" id="btnDownload" type="button">${ICON.download}<span>Télécharger le PDF</span></button>
+          ${d.type === 'facture' ? `<button class="btn" id="btnUbl" type="button">${ICON.download}<span>Fichier Peppol (UBL)</span></button>` : ''}
           ${d.type === 'devis' ? `<button class="btn" id="btnConvert" type="button">${ICON.file}<span>Transformer en facture</span></button>` : ''}
           <button class="btn" id="btnDup" type="button">${ICON.copy}<span>Dupliquer</span></button>
           <button class="btn ghost danger" id="btnDel" type="button">${ICON.trash}<span>Supprimer</span></button>
@@ -518,6 +519,7 @@ function viewEditor() {
   $('#btnPreview').addEventListener('click', preview);
   $('#mbPrev').addEventListener('click', preview);
   $('#btnDownload').addEventListener('click', () => { const pdf = buildPdf(d); if (pdf) downloadBlob(pdf.output('blob'), fileName(d)); });
+  $('#btnUbl')?.addEventListener('click', () => downloadUbl(d));
   $('#btnDup').addEventListener('click', () => {
     const n = newDoc(d.type);
     Object.assign(n, { clientId: d.clientId, client: d.client, conditions: d.conditions, notes: d.notes, tva: d.tva, lines: d.lines.map(l => ({ ...l })) });
@@ -703,6 +705,124 @@ function previewPdf(d) {
   const w = window.open(url, '_blank');
   if (!w) downloadBlob(blob, fileName(d));
   setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+
+/* ======================= PEPPOL (UBL BIS Billing 3.0) ======================= */
+// N° d'entreprise belge (10 chiffres) à partir d'un n° TVA « BE 0123.456.789 »
+function beEnterprise(v) {
+  const s = String(v || '').toUpperCase().replace(/[^0-9A-Z]/g, '').replace(/^BE/, '');
+  if (!/^\d{9,10}$/.test(s)) return null;
+  const n = s.padStart(10, '0');
+  return 97 - (+n.slice(0, 8) % 97) === +n.slice(8) ? n : null; // clé de contrôle modulo 97
+}
+// Vérifie la facture et renvoie la liste des problèmes bloquants
+function peppolProblems(d) {
+  const C = S().company, cl = docClient(d), p = [];
+  if (d.type !== 'facture') p.push('Seules les factures peuvent être envoyées par Peppol.');
+  if (!beEnterprise(C.vat)) p.push('Votre n° de TVA (BE0…) manque ou est incomplet : Réglages → Entreprise.');
+  if (!cl) p.push('Aucun client choisi.');
+  else if (!beEnterprise(cl.vat)) p.push(`Le client « ${cl.name} » n’a pas de n° de TVA belge valable (fiche client). Peppol ne sert qu’entre entreprises.`);
+  if (!usedLines(d).length) p.push('La facture ne contient aucun article.');
+  if (!d.date) p.push('La date de la facture manque.');
+  return p;
+}
+function buildUbl(d, pdfBase64) {
+  const C = S().company, cl = docClient(d), t = totals(d), rate = num(d.tva);
+  const x = s => esc(String(s ?? '').trim());
+  const a = n => round2(n).toFixed(2);
+  const qn = n => String(+num(n).toFixed(4));
+  const sellerNo = beEnterprise(C.vat), buyerNo = beEnterprise(cl.vat);
+  // Catégorie TVA : taux normal (S) ; 0 % entre entreprises = autoliquidation (AE)
+  const cat = rate > 0 ? 'S' : 'AE';
+  const exempt = cat === 'AE' ? '<cbc:TaxExemptionReasonCode>VATEX-EU-AE</cbc:TaxExemptionReasonCode><cbc:TaxExemptionReason>Autoliquidation – TVA due par le cocontractant</cbc:TaxExemptionReason>' : '';
+  const taxCat = tag => `<cac:${tag}><cbc:ID>${cat}</cbc:ID><cbc:Percent>${a(rate)}</cbc:Percent>${tag === 'TaxCategory' ? exempt : ''}<cac:TaxScheme><cbc:ID>VAT</cbc:ID></cac:TaxScheme></cac:${tag}>`;
+  const sellerZip = (String(C.city).match(/^\s*(\d{4,5})\s+(.*)$/) || []);
+  const address = (street, zip, city) => `<cac:PostalAddress>${street ? `<cbc:StreetName>${x(street)}</cbc:StreetName>` : ''}${city ? `<cbc:CityName>${x(city)}</cbc:CityName>` : ''}${zip ? `<cbc:PostalZone>${x(zip)}</cbc:PostalZone>` : ''}<cac:Country><cbc:IdentificationCode>BE</cbc:IdentificationCode></cac:Country></cac:PostalAddress>`;
+  const party = (no, name, addr, contact) => `<cac:Party>
+      <cbc:EndpointID schemeID="0208">${no}</cbc:EndpointID>
+      <cac:PartyName><cbc:Name>${x(name)}</cbc:Name></cac:PartyName>
+      ${addr}
+      <cac:PartyTaxScheme><cbc:CompanyID>BE${no}</cbc:CompanyID><cac:TaxScheme><cbc:ID>VAT</cbc:ID></cac:TaxScheme></cac:PartyTaxScheme>
+      <cac:PartyLegalEntity><cbc:RegistrationName>${x(name)}</cbc:RegistrationName><cbc:CompanyID schemeID="0208">${no}</cbc:CompanyID></cac:PartyLegalEntity>
+      ${contact}
+    </cac:Party>`;
+  const contact = (phone, email) => (phone || email) ? `<cac:Contact>${phone ? `<cbc:Telephone>${x(phone)}</cbc:Telephone>` : ''}${email ? `<cbc:ElectronicMail>${x(email)}</cbc:ElectronicMail>` : ''}</cac:Contact>` : '';
+  const iban = String(C.iban || '').replace(/\s/g, '').toUpperCase(), bic = String(C.bic || '').replace(/\s/g, '').toUpperCase();
+  const lines = usedLines(d).map((l, i) => {
+    let q = num(l.qty), pr = num(l.price);
+    if (pr < 0) { pr = -pr; q = -q; } // prix négatif interdit : on inverse la quantité (remise)
+    const name = String(l.desc || l.code || 'Article').trim().split('\n')[0].slice(0, 200);
+    return `<cac:InvoiceLine>
+    <cbc:ID>${i + 1}</cbc:ID>
+    <cbc:InvoicedQuantity unitCode="C62">${qn(q)}</cbc:InvoicedQuantity>
+    <cbc:LineExtensionAmount currencyID="EUR">${a(num(l.qty) * num(l.price))}</cbc:LineExtensionAmount>
+    <cac:Item>
+      ${String(l.desc || '').trim() && String(l.desc).trim() !== name ? `<cbc:Description>${x(l.desc)}</cbc:Description>` : ''}
+      <cbc:Name>${x(name)}</cbc:Name>
+      ${String(l.code || '').trim() ? `<cac:SellersItemIdentification><cbc:ID>${x(l.code)}</cbc:ID></cac:SellersItemIdentification>` : ''}
+      ${taxCat('ClassifiedTaxCategory')}
+    </cac:Item>
+    <cac:Price><cbc:PriceAmount currencyID="EUR">${String(+pr.toFixed(4))}</cbc:PriceAmount></cac:Price>
+  </cac:InvoiceLine>`;
+  }).join('\n  ');
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<Invoice xmlns="urn:oasis:names:specification:ubl:schema:xsd:Invoice-2" xmlns:cac="urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2" xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2">
+  <cbc:CustomizationID>urn:cen.eu:en16931:2017#compliant#urn:fdc:peppol.eu:2017:poacc:billing:3.0</cbc:CustomizationID>
+  <cbc:ProfileID>urn:fdc:peppol.eu:2017:poacc:billing:01:1.0</cbc:ProfileID>
+  <cbc:ID>${x(d.number)}</cbc:ID>
+  <cbc:IssueDate>${x(d.date)}</cbc:IssueDate>
+  ${d.dueDate ? `<cbc:DueDate>${x(d.dueDate)}</cbc:DueDate>` : ''}
+  <cbc:InvoiceTypeCode>380</cbc:InvoiceTypeCode>
+  ${String(d.notes || '').trim() ? `<cbc:Note>${x(d.notes)}</cbc:Note>` : ''}
+  <cbc:DocumentCurrencyCode>EUR</cbc:DocumentCurrencyCode>
+  <cbc:BuyerReference>${x(d.ref || d.number)}</cbc:BuyerReference>
+  ${pdfBase64 ? `<cac:AdditionalDocumentReference>
+    <cbc:ID>${x(d.number)}</cbc:ID>
+    <cbc:DocumentDescription>Facture PDF</cbc:DocumentDescription>
+    <cac:Attachment><cbc:EmbeddedDocumentBinaryObject mimeCode="application/pdf" filename="${x(fileName(d))}">${pdfBase64}</cbc:EmbeddedDocumentBinaryObject></cac:Attachment>
+  </cac:AdditionalDocumentReference>` : ''}
+  <cac:AccountingSupplierParty>
+    ${party(sellerNo, C.name, address(C.address, sellerZip[1], sellerZip[2] || C.city), contact(C.phone, C.email))}
+  </cac:AccountingSupplierParty>
+  <cac:AccountingCustomerParty>
+    ${party(buyerNo, cl.name, address(cl.address, cl.zip, cl.city), contact(cl.phone, cl.email))}
+  </cac:AccountingCustomerParty>
+  ${iban ? `<cac:PaymentMeans>
+    <cbc:PaymentMeansCode>30</cbc:PaymentMeansCode>
+    <cbc:PaymentID>${x(d.number)}</cbc:PaymentID>
+    <cac:PayeeFinancialAccount><cbc:ID>${x(iban)}</cbc:ID><cbc:Name>${x(C.name)}</cbc:Name>${bic ? `<cac:FinancialInstitutionBranch><cbc:ID>${x(bic)}</cbc:ID></cac:FinancialInstitutionBranch>` : ''}</cac:PayeeFinancialAccount>
+  </cac:PaymentMeans>` : ''}
+  ${String(d.conditions || '').trim() ? `<cac:PaymentTerms><cbc:Note>${x(d.conditions)}</cbc:Note></cac:PaymentTerms>` : ''}
+  <cac:TaxTotal>
+    <cbc:TaxAmount currencyID="EUR">${a(t.tva)}</cbc:TaxAmount>
+    <cac:TaxSubtotal>
+      <cbc:TaxableAmount currencyID="EUR">${a(t.ht)}</cbc:TaxableAmount>
+      <cbc:TaxAmount currencyID="EUR">${a(t.tva)}</cbc:TaxAmount>
+      ${taxCat('TaxCategory')}
+    </cac:TaxSubtotal>
+  </cac:TaxTotal>
+  <cac:LegalMonetaryTotal>
+    <cbc:LineExtensionAmount currencyID="EUR">${a(t.ht)}</cbc:LineExtensionAmount>
+    <cbc:TaxExclusiveAmount currencyID="EUR">${a(t.ht)}</cbc:TaxExclusiveAmount>
+    <cbc:TaxInclusiveAmount currencyID="EUR">${a(t.ttc)}</cbc:TaxInclusiveAmount>
+    <cbc:PayableAmount currencyID="EUR">${a(t.ttc)}</cbc:PayableAmount>
+  </cac:LegalMonetaryTotal>
+  ${lines}
+</Invoice>
+`;
+}
+function downloadUbl(d) {
+  const p = peppolProblems(d);
+  if (p.length) {
+    modal(`<h2>Facture Peppol</h2><p>Impossible de créer le fichier Peppol :</p><ul>${p.map(s => `<li>${esc(s)}</li>`).join('')}</ul>
+      <div class="modal-actions"><button class="btn primary" data-close type="button">OK</button></div>`);
+    return;
+  }
+  const pdf = buildPdf(d);
+  const b64 = pdf ? pdf.output('datauristring').split(',')[1] : '';
+  const xml = buildUbl(d, b64);
+  downloadBlob(new Blob([xml], { type: 'application/xml' }), fileName(d).replace(/\.pdf$/i, '.xml'));
+  toast('Fichier Peppol créé : chargez-le dans votre service Peppol');
 }
 
 /* ======================= ENVOI PAR MAIL ======================= */

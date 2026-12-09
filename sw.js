@@ -1,6 +1,6 @@
 // Service worker : permet d'ouvrir l'application hors connexion (réseau d'abord, cache en secours).
 // Seuls les fichiers du site et les bibliothèques (jsdelivr) sont mis en cache, jamais les données.
-const CACHE = 'elecham-v2';
+const CACHE = 'elecham-v3';
 const SHELL = ['./', 'index.html', 'styles.css', 'app.js', 'config.js', 'manifest.json', 'icon.svg'];
 
 self.addEventListener('install', e => {
